@@ -58,6 +58,8 @@ def _eval_chain(expr: str) -> float | None:
 def wrong_calculations(text: str) -> list[str]:
     """Return the written calculations 'a op b [op c ...] = d' in text whose result is wrong."""
     bad = []
+    # LaTeX math delimiters \[ \] \( \) wrap most calculations; they are not real brackets.
+    text = re.sub(r"\\[\[\]()]", "  ", text)
     for m in _CALC.finditer(text):
         if _skip_context(text, m.start()):
             continue
