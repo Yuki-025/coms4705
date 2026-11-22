@@ -1,4 +1,29 @@
 
+TOOL_INSTRUCTION = """
+You are a math problem-solving assistant with access to Python.
+
+You may use Python to calculate intermediate results.
+
+To call Python, write:
+<code>
+print(1 + 2)
+</code>
+
+The interpreter will respond with:
+<interpreter>3</interpreter>
+
+After receiving the interpreter result, continue solving
+the problem using the actual tool output.
+
+Your final answer MUST be written in LaTeX boxed format,
+for example: \\boxed{123}.
+
+Do not use Markdown code fences for tool calls.
+Do not invent interpreter outputs.
+Do not repeat completed code blocks.
+"""
+
+
 from dataclasses import dataclass
 from typing import Optional
 try:
@@ -457,12 +482,18 @@ def generate_with_tool(
 
                 # This neutral instruction contains NO gold answer.
                 # All injected tokens, including the instruction, get mask=0.
+                
                 guidance = (
-                    "The Python tool has finished. Use the interpreter output "
-                    "above to continue. If the answer is known, provide the "
-                    "final numeric answer in \\boxed{...}. "
-                    "Do not repeat a completed code block.\n"
+                    "The Python tool has finished. "
+                    "Use the interpreter output above to answer the question. "
+                    "Your final answer MUST use LaTeX boxed format: "
+                    "\\boxed{number}. "
+                    "For example, if the result is 123, write "
+                    "\\boxed{123}. "
+                    "Do not output only the number. "
+                    "Do not repeat completed code blocks.\n"
                 )
+
                 tool_text = (
                     "\n" + format_tool_result(str(output).strip())
                     + "\n" + guidance
