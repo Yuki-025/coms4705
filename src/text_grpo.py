@@ -1,49 +1,50 @@
 """Text-only GRPO on GSM8K with LoRA (Qwen2.5-1.5B-Instruct).
 
+Prompt and reward come from src/data.py and src/verifier.py, so training uses exactly
+the same prompt and the same answer checking as evaluation.
+
 Usage in Colab:
-    import sys; sys.path.insert(0, "/content/coms4705/src")
-    from text_grpo import *
+    import sys; sys.path.insert(0, "/content/coms4705")
+    from src import text_grpo as tg
 """
 import itertools
 import random
-import re
 import time
 
 import torch
 from vllm import SamplingParams
 from vllm.lora.request import LoRARequest
 
+from .data import build_prompt
+from .verifier import reward as _shared_reward
+
 MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
-SYSTEM = "Please reason step by step, and put your final answer within \\boxed{}."
 LORA_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj",   # attention
                 "gate_proj", "up_proj", "down_proj"]      # MLP
 
 
 # ---------------------------------------------------------------------------
-# Data
+# Data, prompt, reward (shared with evaluation)
 # ---------------------------------------------------------------------------
 
 def gold_answer(example):
-    """Extract the final answer after '####' and remove commas (e.g. '1,000' -> '1000')."""
+    """Gold answer as a clean string. Works for raw GSM8K ('... #### 1,000') and for the
+    jsonl files from src/data.py, whose 'answer' field is already just the final answer."""
     return example["answer"].split("####")[-1].strip().replace(",", "")
 
 
 def make_prompt(tok, question):
-    """Wrap a question in Qwen's chat format, ending where the assistant should start writing."""
-    messages = [
-        {"role": "system", "content": SYSTEM},
-        {"role": "user", "content": question},
-    ]
-    return tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    """Same prompt as evaluation: src/data.py build_prompt."""
+    return build_prompt(tok, question)
 
 
-# ---------------------------------------------------------------------------
-# Reward (temporary verifier: number inside the last \boxed{} vs. gold)
-# ---------------------------------------------------------------------------
+def reward(response, gold, dataset="gsm8k"):
+    """Same reward as evaluation: src/verifier.py reward (strict: only the last \\boxed{} counts)."""
+    return float(_shared_reward(response, gold, dataset))
+
 
 def last_boxed(text):
-    """Return the content of the LAST \\boxed{...} in text, or None.
-    Counts braces so nested ones like \\boxed{\\frac{1}{2}} work."""
+    """Return the content of the LAST \\boxed{...} in text, or None (used only for logging boxed_rate)."""
     start = text.rfind("\\boxed{")
     if start < 0:
         return None
@@ -57,27 +58,6 @@ def last_boxed(text):
             if depth == 0:
                 return text[i:j]
     return None  # braces never closed (e.g. response was cut off)
-
-
-def to_number(s):
-    """Turn strings like '1,776', '\\$18', '18 \\text{ dollars}' into a float, or None."""
-    if s is None:
-        return None
-    s = re.sub(r"\\text\{[^}]*\}", "", s)          # drop \text{...} (units)
-    s = s.replace(",", "").replace("\\$", "").replace("$", "")
-    s = s.replace("\\%", "").replace("%", "").strip()
-    try:
-        return float(s)
-    except ValueError:
-        return None
-
-
-def reward(response, gold):
-    """1.0 if the boxed answer equals the gold answer, else 0.0 (no box -> 0)."""
-    pred = to_number(last_boxed(response))
-    if pred is None:
-        return 0.0
-    return 1.0 if abs(pred - float(gold)) < 1e-6 else 0.0
 
 
 def has_boxed(response):
