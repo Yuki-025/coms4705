@@ -16,7 +16,7 @@ from vllm import SamplingParams
 from vllm.lora.request import LoRARequest
 
 from .data import build_prompt
-from .verifier import reward as _shared_reward
+from .verifier import extract_boxed, reward as _shared_reward
 
 MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
 LORA_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj",   # attention
@@ -43,26 +43,9 @@ def reward(response, gold, dataset="gsm8k"):
     return float(_shared_reward(response, gold, dataset))
 
 
-def last_boxed(text):
-    """Return the content of the LAST \\boxed{...} in text, or None (used only for logging boxed_rate)."""
-    start = text.rfind("\\boxed{")
-    if start < 0:
-        return None
-    i = start + len("\\boxed{")
-    depth = 1
-    for j in range(i, len(text)):
-        if text[j] == "{":
-            depth += 1
-        elif text[j] == "}":
-            depth -= 1
-            if depth == 0:
-                return text[i:j]
-    return None  # braces never closed (e.g. response was cut off)
-
-
 def has_boxed(response):
-    """Whether the response contains a complete \\boxed{...}."""
-    return last_boxed(response) is not None
+    """Whether the response has a complete \\boxed{...}, using the same extractor as evaluation."""
+    return extract_boxed(response) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -176,7 +159,7 @@ class LoraSyncer:
 
 
 def train_step(model, optimizer, llm, tok, syncer, dataset, lora_req,
-               n_questions=32, group_size=8, max_tokens=512, temperature=1.0,
+               n_questions=32, group_size=8, max_tokens=1024, temperature=1.0,
                beta=0.0, micro_batch=4):
     """One full GRPO step: sample -> generate -> score -> advantages -> update -> sync.
     Returns (new_lora_req, stats dict)."""
