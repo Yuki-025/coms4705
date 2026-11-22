@@ -4,6 +4,7 @@ Usage in Colab:
     import sys; sys.path.insert(0, "/content/coms4705/src")
     from text_grpo import *
 """
+import itertools
 import random
 import re
 import time
@@ -175,15 +176,21 @@ def grpo_update(model, optimizer, prompt_ids_list, resp_ids_list, advantages, pa
     return total_loss, grad_norm.item()
 
 
+# One counter for the whole Python process, shared by every LoraSyncer.
+# vLLM caches adapters by id, so an id must never be reused while the same vLLM engine is alive
+# (e.g. creating a second LoraSyncer in the same session must not start again from 1).
+_LORA_IDS = itertools.count(1)
+
+
 class LoraSyncer:
-    """Saves the current LoRA and hands vLLM a LoRARequest with a fresh id each time."""
+    """Saves the current LoRA and hands vLLM a LoRARequest with a never-reused id each time."""
 
     def __init__(self, sync_dir="/content/lora_sync"):
         self.sync_dir = sync_dir
-        self.version = 0
+        self.version = None
 
     def sync(self, model):
-        self.version += 1                      # new id, so vLLM won't reuse a cached old adapter
+        self.version = next(_LORA_IDS)         # unique within this process
         model.save_pretrained(self.sync_dir)
         return LoRARequest(f"policy_v{self.version}", self.version, self.sync_dir)
 
