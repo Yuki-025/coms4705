@@ -1,0 +1,10 @@
+{
+  "total": 50,
+  "code_executed": 42,
+  "correct_answers": 29,
+  "verified_traces": 29,
+  "execution_success_rate": 0.84,
+  "answer_accuracy": 0.58,
+  "total_seconds": 133.02,
+  "interpreter": "restricted arithmetic AST"
+}
