@@ -131,6 +131,8 @@ def sft(args, root):
     with open(f"{root}/results/cold_start/traces.jsonl") as f:
         rows = [json.loads(line) for line in f]
     print(f"{len(rows)} traces")
+    if not rows:
+        raise SystemExit("No traces to train on: run the gen stage first (or with more questions).")
 
     random.seed(args.seed)
     torch.manual_seed(args.seed)
