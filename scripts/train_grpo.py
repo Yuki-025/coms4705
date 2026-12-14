@@ -4,8 +4,11 @@ Same training logic and checkpoint layout as notebooks/text_grpo_train.ipynb:
     <root>/checkpoints/<run_name>/{latest, step_25, step_50, ...}
     <root>/results/<run_name>/{config.json, train_log.csv}
 
-Example (text-only GRPO on the GSM8K + MATH levels 1-3 mix, seed 0):
-    python scripts/train_grpo.py --root ~/coms4705-project --run_name text_grpo_mix_s0 --data mix
+Examples (GSM8K + MATH levels 1-3 mix, seed 0):
+    python scripts/train_grpo.py --root ~/coms4705-project --run_name text_grpo_mix_s0 --mode text
+    python scripts/train_grpo.py --root ~/coms4705-project --run_name tool_grpo_mix_s0 --mode tool
+    # cold start: start from an SFT LoRA instead of a zero LoRA
+    python scripts/train_grpo.py ... --mode tool --init_adapter ~/coms4705-project/checkpoints/sft/final
 
 If the run is interrupted, run the exact same command again: it resumes from latest/.
 """
@@ -21,15 +24,21 @@ import time
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
-STAT_KEYS = ["reward_mean", "reward_gsm8k", "reward_math", "boxed_rate", "resp_len_mean",
+TEXT_KEYS = ["reward_mean", "reward_gsm8k", "reward_math", "boxed_rate", "resp_len_mean",
              "frac_truncated", "frac_groups_all_correct", "frac_groups_all_wrong", "n_trained",
              "loss", "grad_norm", "time_gen", "time_train", "time_total"]
+TOOL_KEYS = TEXT_KEYS[:4] + ["tool_call_rate", "tool_calls_mean", "exec_ok_rate", "acc_with_tool",
+                             "acc_without_tool", "model_tokens_mean"] + TEXT_KEYS[4:]
 
 
 def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--root", required=True, help="folder with data/, checkpoints/, results/")
     p.add_argument("--run_name", required=True)
+    p.add_argument("--mode", choices=["text", "tool"], default="text")
+    p.add_argument("--instruction", default="optional", help="tool mode: key of tool_grpo.TOOL_INSTRUCTIONS")
+    p.add_argument("--max_tool_calls", type=int, default=3)
+    p.add_argument("--init_adapter", default=None, help="LoRA folder to start from (cold start)")
     p.add_argument("--data", choices=["gsm8k", "mix"], default="mix")
     p.add_argument("--math_frac", type=float, default=0.5, help="share of MATH questions per batch (mix only)")
     p.add_argument("--seed", type=int, default=0)
@@ -58,6 +67,8 @@ def main():
     from vllm import LLM
 
     from src import text_grpo as tg
+    if args.mode == "tool":
+        from src import tool_grpo
     from src.data import load_split, prepare_all
     from src.math_train import OUT_NAME as MATH_TRAIN, prepare_math_train
 
@@ -88,7 +99,8 @@ def main():
 
     # ---- Config (saved for the report) ----
     config = {**vars(args), "model": tg.MODEL, "lora_targets": tg.LORA_TARGETS,
-              "prompt": "src/data.py build_prompt (COT_INSTRUCTION)",
+              "prompt": ("src/data.py build_prompt (COT_INSTRUCTION)" if args.mode == "text" else
+                         f"build_prompt with tool_grpo.TOOL_INSTRUCTIONS['{args.instruction}']"),
               "reward": "src/verifier.py reward, strict (last \\boxed{}), per-question dataset",
               "gsm8k_train_size": len(gsm), "math_train_size": len(math_rows)}
     with open(f"{result_dir}/config.json", "w") as f:
@@ -111,12 +123,16 @@ def main():
         r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=0.0,
         task_type="CAUSAL_LM", target_modules=tg.LORA_TARGETS))
     model.print_trainable_parameters()
+    if args.init_adapter:                       # cold start: begin from the SFT LoRA
+        set_peft_model_state_dict(model, load_file(f"{os.path.expanduser(args.init_adapter)}/adapter_model.safetensors"))
+        print(f"Initialized LoRA from {args.init_adapter}")
 
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(params, lr=args.lr, weight_decay=0.0)
     syncer = tg.LoraSyncer(f"/tmp/lora_sync_{args.run_name}")
-    lora_req = None
+    lora_req = syncer.sync(model) if args.init_adapter else None
 
+    STAT_KEYS = TOOL_KEYS if args.mode == "tool" else TEXT_KEYS
     fields = ["step"] + STAT_KEYS + ["gpu_hours"]
 
     def save_checkpoint(folder, step, gpu_hours):
@@ -153,11 +169,19 @@ def main():
 
     # ---- Training loop ----
     for step in range(start_step + 1, args.total_steps + 1):
-        lora_req, s = tg.train_step(
-            model, optimizer, llm, tok, syncer, gsm, lora_req,
-            n_questions=args.n_questions, group_size=args.group_size,
-            max_tokens=args.max_tokens, temperature=args.temperature,
-            beta=args.beta_kl, micro_batch=args.micro_batch, sample_fn=sample_fn)
+        if args.mode == "text":
+            lora_req, s = tg.train_step(
+                model, optimizer, llm, tok, syncer, gsm, lora_req,
+                n_questions=args.n_questions, group_size=args.group_size,
+                max_tokens=args.max_tokens, temperature=args.temperature,
+                beta=args.beta_kl, micro_batch=args.micro_batch, sample_fn=sample_fn)
+        else:
+            lora_req, s = tool_grpo.train_step(
+                model, optimizer, llm, tok, syncer, sample_fn, lora_req,
+                instruction=tool_grpo.TOOL_INSTRUCTIONS[args.instruction],
+                n_questions=args.n_questions, group_size=args.group_size,
+                max_tokens=args.max_tokens, temperature=args.temperature,
+                max_tool_calls=args.max_tool_calls, micro_batch=args.micro_batch)
         gpu_hours += s["time_total"] / 3600
 
         with open(log_path, "a", newline="") as f:
@@ -167,7 +191,8 @@ def main():
         print(f"step {step:3d} | reward {s['reward_mean']:.3f} (gsm {s['reward_gsm8k']:.2f}, "
               f"math {s['reward_math']:.2f}) | boxed {s['boxed_rate']:.3f} | len {s['resp_len_mean']:.0f} | "
               f"trunc {s['frac_truncated']:.3f} | gnorm {s['grad_norm']:.3f} | "
-              f"{s['time_total']:.0f}s | {gpu_hours:.2f} GPU-h", flush=True)
+              + (f"tool {s['tool_call_rate']:.2f} exec_ok {s['exec_ok_rate']:.2f} | " if args.mode == "tool" else "")
+              + f"{s['time_total']:.0f}s | {gpu_hours:.2f} GPU-h", flush=True)
 
         if math.isnan(s["grad_norm"]):
             print("NaN gradient -- stopping.")
