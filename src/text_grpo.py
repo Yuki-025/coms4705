@@ -1,4 +1,4 @@
-"""Text-only GRPO on GSM8K with LoRA (Qwen2.5-1.5B-Instruct).
+"""Text-only GRPO on GSM8K (optionally mixed with MATH) with LoRA (Qwen2.5-1.5B-Instruct).
 
 Prompt and reward come from src/data.py and src/verifier.py, so training uses exactly
 the same prompt and the same answer checking as evaluation.
@@ -27,9 +27,17 @@ LORA_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj",   # attention
 # Data, prompt, reward (shared with evaluation)
 # ---------------------------------------------------------------------------
 
+def dataset_of(example):
+    """Which answer checker to use: 'gsm8k' (numeric) or 'math' (math-verify)."""
+    return "gsm8k" if example.get("dataset", "gsm8k") == "gsm8k" else "math"
+
+
 def gold_answer(example):
-    """Gold answer as a clean string. Works for raw GSM8K ('... #### 1,000') and for the
-    jsonl files from src/data.py, whose 'answer' field is already just the final answer."""
+    """Gold answer as a clean string.
+    GSM8K: works for raw GSM8K ('... #### 1,000') and for the jsonl files from src/data.py.
+    MATH: returned unchanged (commas matter there, e.g. '(1,2)')."""
+    if dataset_of(example) != "gsm8k":
+        return example["answer"].strip()
     return example["answer"].split("####")[-1].strip().replace(",", "")
 
 
@@ -160,15 +168,21 @@ class LoraSyncer:
 
 def train_step(model, optimizer, llm, tok, syncer, dataset, lora_req,
                n_questions=32, group_size=8, max_tokens=1024, temperature=1.0,
-               beta=0.0, micro_batch=4):
+               beta=0.0, micro_batch=4, sample_fn=None):
     """One full GRPO step: sample -> generate -> score -> advantages -> update -> sync.
+    `sample_fn(n)` (optional) returns n examples, e.g. a GSM8K/MATH mix; otherwise
+    n_questions are drawn uniformly from `dataset`.
     Returns (new_lora_req, stats dict)."""
     t0 = time.time()
 
     # 1) Pick questions and build prompts
-    batch = [dataset[i] for i in random.sample(range(len(dataset)), n_questions)]
+    if sample_fn is not None:
+        batch = sample_fn(n_questions)
+    else:
+        batch = [dataset[i] for i in random.sample(range(len(dataset)), n_questions)]
     prompts = [make_prompt(tok, ex["question"]) for ex in batch]
     golds = [gold_answer(ex) for ex in batch]
+    kinds = [dataset_of(ex) for ex in batch]
 
     # 2) Generate group_size responses per question with the CURRENT policy
     sp = SamplingParams(n=group_size, temperature=temperature, max_tokens=max_tokens)
@@ -177,12 +191,12 @@ def train_step(model, optimizer, llm, tok, syncer, dataset, lora_req,
 
     # 3) Score
     prompt_ids_list, resp_ids_list, texts, rewards = [], [], [], []
-    for out, gold in zip(outs, golds):
+    for out, gold, kind in zip(outs, golds, kinds):
         for o in out.outputs:
             prompt_ids_list.append(out.prompt_token_ids)
             resp_ids_list.append(list(o.token_ids))
             texts.append(o.text)
-            rewards.append(reward(o.text, gold))
+            rewards.append(reward(o.text, gold, kind))
 
     # 4) Advantages; keep only responses that carry a learning signal
     adv = compute_advantages(rewards, group_size)
@@ -203,8 +217,16 @@ def train_step(model, optimizer, llm, tok, syncer, dataset, lora_req,
     new_lora_req = syncer.sync(model)
 
     r = torch.tensor(rewards).view(-1, group_size)
+    per_q = r.mean(dim=1).tolist()                    # accuracy of each question's group
+
+    def _mean_for(k):
+        vals = [a for a, kd in zip(per_q, kinds) if kd == k]
+        return sum(vals) / len(vals) if vals else float("nan")
+
     stats = {
         "reward_mean": r.mean().item(),
+        "reward_gsm8k": _mean_for("gsm8k"),
+        "reward_math": _mean_for("math"),
         "boxed_rate": sum(has_boxed(t) for t in texts) / len(texts),
         "resp_len_mean": sum(len(x) for x in resp_ids_list) / len(resp_ids_list),
         "frac_truncated": sum(o.finish_reason == "length" for out in outs for o in out.outputs) / len(texts),
