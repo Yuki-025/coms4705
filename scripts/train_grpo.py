@@ -37,7 +37,7 @@ def parse_args():
     p.add_argument("--run_name", required=True)
     p.add_argument("--mode", choices=["text", "tool"], default="text")
     p.add_argument("--instruction", default="optional", help="tool mode: key of tool_grpo.TOOL_INSTRUCTIONS")
-    p.add_argument("--max_tool_calls", type=int, default=3)
+    p.add_argument("--max_tool_calls", type=int, default=4)
     p.add_argument("--init_adapter", default=None, help="LoRA folder to start from (cold start)")
     p.add_argument("--data", choices=["gsm8k", "mix"], default="mix")
     p.add_argument("--math_frac", type=float, default=0.5, help="share of MATH questions per batch (mix only)")
