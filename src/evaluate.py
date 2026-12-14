@@ -143,8 +143,11 @@ def _default_generate(llm, prompts, sampling_params, lora_request=None):
 
 def _tool_stats(responses: list[str]) -> dict:
     """Share of responses that call the tool, and share of tool calls that executed without error."""
-    used = [r for r in responses if "<code>" in r]
-    outputs = [o for r in used for o in re.findall(r"<interpreter>(.*?)</interpreter>", r, re.S)]
+    # Both tool formats: <code>/<interpreter> and Qwen's ```python / ```output (src/tool_grpo.py).
+    used = [r for r in responses if "<code>" in r or "```output" in r]
+    outputs = [o for r in used
+               for o in re.findall(r"<interpreter>(.*?)</interpreter>|```output(.*?)```", r, re.S)]
+    outputs = [a or b for a, b in outputs]
     err = [o for o in outputs if re.search(r"Error|Traceback|Timeout", o)]
     return {
         "tool_call_rate": len(used) / max(1, len(responses)),

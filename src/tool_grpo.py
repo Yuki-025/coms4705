@@ -1,7 +1,10 @@
-"""Tool-integrated GRPO: the model may write Python between <code> and </code>; we run it
-and append the printed output between <interpreter> and </interpreter>, then let the
-model continue. Interpreter tokens are part of the context but get loss_mask = 0, so the
-policy is only trained on tokens it generated itself.
+"""Tool-integrated GRPO: the model may write a ```python code block followed by ```output
+(the tool format Qwen2.5 was trained with); generation stops there, we run the code and
+append its real output, then let the model continue. The older <code>...</code> format is
+also accepted (output returned in <interpreter>...</interpreter>). Interpreter tokens are
+part of the context but get loss_mask = 0, so the policy is only trained on tokens it
+generated itself. Code runs statefully within one response: earlier successful blocks are
+re-run silently first, so variables carry over (like a notebook).
 
 Reuses the text-only pieces from src/text_grpo.py (log-probs, advantages, LoRA sync,
 gold answers, shared reward), so the two runs differ only in the rollout.
@@ -10,6 +13,7 @@ Usage:
     from src import tool_grpo as tool
     rollouts = tool.tool_rollout(llm, tok, prompts, lora_req)     # list of dicts
 """
+import ast
 import os
 import re
 import subprocess
@@ -31,9 +35,9 @@ from .text_grpo import (compute_advantages, compute_logprobs, dataset_of, gold_a
 # ---------------------------------------------------------------------------
 
 _TOOL_DESCRIPTION = (
-    "You have access to a Python interpreter. To use it, write Python code between "
-    "<code> and </code>. The code is executed and everything it prints is returned to you "
-    "between <interpreter> and </interpreter>. "
+    "You can run Python code: write it in a ```python code block, then write ```output on "
+    "the next line and stop. The code will be executed and its printed output will be shown "
+    "to you. Variables persist between code blocks. "
 )
 
 _EXAMPLE = r"""
@@ -41,12 +45,12 @@ _EXAMPLE = r"""
 Example:
 Question: A store sells pens for $1.25 each. How much do 36 pens cost?
 Solution: Each pen costs $1.25, so 36 pens cost 36 * 1.25 dollars.
-<code>
+```python
 print(36 * 1.25)
-</code>
-<interpreter>
+```
+```output
 45.0
-</interpreter>
+```
 So 36 pens cost $45. The answer is \boxed{45}."""
 
 TOOL_INSTRUCTIONS = {
@@ -62,9 +66,14 @@ TOOL_INSTRUCTIONS = {
     "forced_fewshot": ("Solve the following math problem step by step. " + _TOOL_DESCRIPTION +
                        "Always use Python to carry out the calculations. "
                        "Put your final answer within \\boxed{}." + _EXAMPLE),
+    # The tool-integrated reasoning instruction used by Qwen2.5-Math.
+    "qwen_tir": ("Please integrate natural language reasoning with programs to solve the problem, "
+                 "and put your final answer within \\boxed{}."),
 }
 
 CODE_OPEN, CODE_CLOSE = "<code>", "</code>"
+OUTPUT_FENCE = "```output"
+STOP_STRINGS = [CODE_CLOSE, OUTPUT_FENCE]
 
 
 # ---------------------------------------------------------------------------
@@ -73,16 +82,38 @@ CODE_OPEN, CODE_CLOSE = "<code>", "</code>"
 
 # Prepended to every program: cap memory at 2 GB so a runaway program cannot take down the VM.
 _LIMITS = "import resource as _rs\n_rs.setrlimit(_rs.RLIMIT_AS, (2 << 30, 2 << 30))\n"
-_LIMIT_LINES = _LIMITS.count("\n")
 
 
-def run_python(code, timeout=5.0):
+def _autoprint(code):
+    """Like a notebook: if the last statement is a bare expression (e.g. `total`), print it."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return code                                    # let Python report the syntax error
+    if tree.body and isinstance(tree.body[-1], ast.Expr):
+        value = tree.body[-1].value
+        is_print = isinstance(value, ast.Call) and getattr(value.func, "id", None) == "print"
+        if not is_print:
+            tree.body[-1] = ast.Expr(ast.Call(func=ast.Name("print", ast.Load()), args=[value], keywords=[]))
+            return ast.unparse(ast.fix_missing_locations(tree))
+    return code
+
+
+def run_python(code, history=(), timeout=5.0):
     """Run model-written code in a separate, isolated (-I) Python process with a time and
-    memory limit, inside an empty temp folder. Returns {"ok": bool, "output": str}.
+    memory limit, inside an empty temp folder. `history` = earlier successful blocks of the
+    same response; they are re-run first with output silenced, so variables persist.
+    Returns {"ok": bool, "output": str}.
     Not a security sandbox: only run this on a throwaway VM / Colab, never on your laptop."""
+    prefix = _LIMITS
+    if history:
+        prefix += ("import sys as _sys, os as _os\n_real_stdout = _sys.stdout\n"
+                   "_sys.stdout = open(_os.devnull, 'w')\n"
+                   + "\n".join(history) + "\n_sys.stdout = _real_stdout\n")
+    n_prefix = prefix.count("\n")
     with tempfile.TemporaryDirectory() as tmp:
         try:
-            r = subprocess.run([sys.executable, "-I", "-c", _LIMITS + code], cwd=tmp,
+            r = subprocess.run([sys.executable, "-I", "-c", prefix + _autoprint(code)], cwd=tmp,
                                capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             return {"ok": False, "output": f"TimeoutError: execution exceeded {timeout:.0f} seconds"}
@@ -91,9 +122,8 @@ def run_python(code, timeout=5.0):
         if not out:
             out = "(no output; use print() to see results)"
         return {"ok": True, "output": out[:600]}
-    # Keep only the end of the traceback (the error line), shifted back to the model's line numbers.
-    err = re.sub(r'line (\d+)', lambda m: f"line {max(1, int(m.group(1)) - _LIMIT_LINES)}",
-                 r.stderr.strip())
+    # Keep only the end of the traceback, with line numbers relative to the model's own block.
+    err = re.sub(r'line (\d+)', lambda m: f"line {max(1, int(m.group(1)) - n_prefix)}", r.stderr.strip())
     return {"ok": False, "output": err[-400:]}
 
 
@@ -109,13 +139,26 @@ def extract_code(segment_text):
     return code.strip("\n") or None
 
 
-def interpreter_text(result):
+def extract_fenced_code(segment_text):
+    """Code of the last ```python block before the trailing ```output, or None."""
+    end = segment_text.rfind(OUTPUT_FENCE)
+    body = segment_text[:end] if end >= 0 else segment_text
+    blocks = re.findall(r"```(?:python|py)[^\n]*\n(.*?)```", body, flags=re.DOTALL)
+    code = blocks[-1].strip("\n") if blocks else ""
+    return code or None
+
+
+def interpreter_text(result, fmt):
+    """Text appended after the model's tool call. fmt: 'fenced' (after ```output) or 'xml'."""
+    if fmt == "fenced":
+        return f"\n{result['output']}\n```\n"
     return f"\n<interpreter>\n{result['output']}\n</interpreter>\n"
 
 
 def strip_interpreter(text):
-    """Remove interpreter blocks (used to check that the final answer was written by the model)."""
-    return re.sub(r"<interpreter>.*?</interpreter>", "", text, flags=re.DOTALL)
+    """Remove tool outputs (used to check that the final answer was written by the model)."""
+    text = re.sub(r"<interpreter>.*?</interpreter>", "", text, flags=re.DOTALL)
+    return re.sub(r"```output.*?```", "", text, flags=re.DOTALL)
 
 
 # ---------------------------------------------------------------------------
@@ -123,7 +166,7 @@ def strip_interpreter(text):
 # ---------------------------------------------------------------------------
 
 def tool_rollout(llm, tok, prompts, lora_req=None, *, temperature=1.0, top_p=1.0,
-                 max_tokens=1024, max_tool_calls=3, use_tool=True, n_workers=16):
+                 max_tokens=1024, max_tool_calls=4, use_tool=True, n_workers=16):
     """Generate one response per prompt, letting the model call Python.
 
     All prompts advance together: each round generates (batched) until every active
@@ -136,7 +179,7 @@ def tool_rollout(llm, tok, prompts, lora_req=None, *, temperature=1.0, top_p=1.0
         n_tool_calls, n_tool_ok, finish_reason ("stop" or "length")
     """
     prompt_ids = tok(prompts, add_special_tokens=False)["input_ids"]
-    states = [{"prompt_ids": list(p), "resp": [], "mask": [], "calls": 0, "ok": 0,
+    states = [{"prompt_ids": list(p), "resp": [], "mask": [], "calls": 0, "ok": 0, "history": [],
                "finish": "length", "done": False} for p in prompt_ids]
     max_rounds = max_tool_calls + 2 if use_tool else 1
     pool = ThreadPoolExecutor(max_workers=n_workers)
@@ -154,14 +197,14 @@ def tool_rollout(llm, tok, prompts, lora_req=None, *, temperature=1.0, top_p=1.0
             allow_tool = use_tool and s["calls"] < max_tool_calls and rnd < max_rounds - 1
             params.append(SamplingParams(
                 n=1, temperature=temperature, top_p=top_p, max_tokens=remaining,
-                stop=[CODE_CLOSE] if allow_tool else None, include_stop_str_in_output=True))
+                stop=STOP_STRINGS if allow_tool else None, include_stop_str_in_output=True))
             reqs.append(s)
         if not reqs:
             break
         outs = llm.generate([TokensPrompt(prompt_token_ids=s["prompt_ids"] + s["resp"]) for s in reqs],
                             params, lora_request=lora_req, use_tqdm=False)
 
-        pending = []                                    # (state, code) pairs to execute
+        pending = []                                    # (state, code, format) to execute
         for s, out in zip(reqs, outs):
             o = out.outputs[0]
             ids = list(o.token_ids)
@@ -169,19 +212,25 @@ def tool_rollout(llm, tok, prompts, lora_req=None, *, temperature=1.0, top_p=1.0
             s["mask"] += [1] * len(ids)
             if o.finish_reason == "length" or len(s["resp"]) >= max_tokens:
                 s["finish"], s["done"] = "length", True
-            elif o.finish_reason == "stop" and o.stop_reason == CODE_CLOSE:
-                code = extract_code(tok.decode(ids, skip_special_tokens=True))
+            elif o.finish_reason == "stop" and o.stop_reason in STOP_STRINGS:
+                seg = tok.decode(ids, skip_special_tokens=True)
+                if o.stop_reason == OUTPUT_FENCE:
+                    code, fmt = extract_fenced_code(seg), "fenced"
+                else:
+                    code, fmt = extract_code(seg), "xml"
                 if code is not None:
-                    pending.append((s, code))
-                # an orphan </code> without <code>: just let the model keep going next round
+                    pending.append((s, code, fmt))
+                # a stray ```output or </code> without code: just let the model keep going
             else:                                       # EOS: the answer is finished
                 s["finish"], s["done"] = "stop", True
 
-        results = list(pool.map(lambda sc: run_python(sc[1]), pending))
-        for (s, _), res in zip(pending, results):
+        results = list(pool.map(lambda p: run_python(p[1], p[0]["history"]), pending))
+        for (s, code, fmt), res in zip(pending, results):
             s["calls"] += 1
             s["ok"] += int(res["ok"])
-            tool_ids = tok(interpreter_text(res), add_special_tokens=False)["input_ids"]
+            if res["ok"]:
+                s["history"].append(code)
+            tool_ids = tok(interpreter_text(res, fmt), add_special_tokens=False)["input_ids"]
             if len(s["resp"]) + len(tool_ids) >= max_tokens:      # no room for the output
                 s["finish"], s["done"] = "length", True
                 continue
@@ -246,7 +295,7 @@ def _mean(xs):
 
 def train_step(model, optimizer, llm, tok, syncer, sample_fn, lora_req, *, instruction,
                n_questions=32, group_size=8, max_tokens=1024, temperature=1.0,
-               max_tool_calls=3, micro_batch=4):
+               max_tool_calls=4, micro_batch=4):
     """sample -> tool rollouts -> score -> advantages -> masked update -> sync LoRA.
     Returns (new_lora_req, stats dict)."""
     t0 = time.time()
@@ -307,7 +356,7 @@ def train_step(model, optimizer, llm, tok, syncer, sample_fn, lora_req, *, instr
 # Evaluation hook for src/evaluate.py
 # ---------------------------------------------------------------------------
 
-def make_eval_generate_fn(tok, max_tool_calls=3):
+def make_eval_generate_fn(tok, max_tool_calls=4):
     """generate_fn for src.evaluate.evaluate(..., instruction=TOOL_INSTRUCTIONS[...]).
     Signature: (llm, prompts, sampling_params, lora_request) -> list[list[str]]."""
     def generate_fn(llm, prompts, sp, lora_request=None):
