@@ -30,6 +30,7 @@ TOOL_EVALS = {
     "Cold start + tool GRPO, step 25": "tool_grpo_sft_s0_step25",
     "Tool GRPO (from scratch)": "tool_grpo_mix_s0",
     "Cold start + tool GRPO, step 100": "tool_grpo_sft_mix_s0",
+    "Cold start + tool GRPO, step 100 (seed 1)": "tool_grpo_sft_mix_s1",
 }
 INK, INK2, GRID = "#191919", "#666666", "#e6e6e6"
 WINDOW = 10
